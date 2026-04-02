@@ -2,31 +2,31 @@
  * px4_bridge_node.cpp
  *
  * 역할:
- *   1. PX4(NED) → ROS(ENU) 좌표 변환 및 표준 토픽 퍼블리시
- *   2. TF 브로드캐스트 (map → odom → base_link)
- *   3. Offboard 모드 전환 및 Arming 관리
- *   4. MPC 가속도 명령(ENU) → PX4(NED) 변환 후 전송
+ * 1. PX4(NED) → ROS(ENU) 좌표 변환 및 표준 토픽 퍼블리시
+ * 2. TF 브로드캐스트 (map → odom → base_link)
+ * 3. Offboard 모드 전환 및 Arming 관리 (수정됨: Arming 먼저 수행)
+ * 4. MPC 가속도 명령(ENU) → PX4(NED) 변환 후 전송
  *
  * 이 노드만 px4_msgs를 알고 있음. mpc_node는 완전히 플랫폼 독립적.
  *
  * 좌표계:
- *   PX4 VehicleOdometry : NED  (x=North, y=East,  z=Down)
- *   ROS map / nav_msgs  : ENU  (x=East,  y=North,  z=Up)
+ * PX4 VehicleOdometry : NED  (x=North, y=East,  z=Down)
+ * ROS map / nav_msgs  : ENU  (x=East,  y=North,  z=Up)
  *
- *   NED → ENU : [xe, ye, ze] = [ yn,  xn, -zn]
- *   ENU → NED : [xn, yn, zn] = [ ye,  xe, -ze]
+ * NED → ENU : [xe, ye, ze] = [ yn,  xn, -zn]
+ * ENU → NED : [xn, yn, zn] = [ ye,  xe, -ze]
  *
  * 구독:
- *   /fmu/out/vehicle_odometry   (px4_msgs/VehicleOdometry,  NED)
- *   /fmu/out/vehicle_status     (px4_msgs/VehicleStatus)
- *   /nmpc/cmd_accel             (geometry_msgs/Vector3Stamped, ENU)
+ * /fmu/out/vehicle_odometry   (px4_msgs/VehicleOdometry,  NED)
+ * /fmu/out/vehicle_status_v1     (px4_msgs/VehicleStatus)
+ * /nmpc/cmd_accel             (geometry_msgs/Vector3Stamped, ENU)
  *
  * 퍼블리시:
- *   /bridge/odom                (nav_msgs/Odometry,           ENU)
- *   /fmu/in/trajectory_setpoint (px4_msgs/TrajectorySetpoint, NED)
- *   /fmu/in/offboard_control_mode
- *   /fmu/in/vehicle_command
- *   TF: map → odom (static), odom → base_link (dynamic)
+ * /bridge/odom                (nav_msgs/Odometry,           ENU)
+ * /fmu/in/trajectory_setpoint (px4_msgs/TrajectorySetpoint, NED)
+ * /fmu/in/offboard_control_mode
+ * /fmu/in/vehicle_command
+ * TF: map → odom (static), odom → base_link (dynamic)
  */
 
 #include <rclcpp/rclcpp.hpp>
@@ -82,7 +82,7 @@ inline void to_ned(double xe, double ye, double ze,
  *
  * PX4: q = [w, x, y, z], 기준계 NED
  * 변환: q_enu = q_rot * q_ned
- *   q_rot = NED→ENU 기준계 회전 (Rx(π) · Rz(π/2))
+ * q_rot = NED→ENU 기준계 회전 (Rx(π) · Rz(π/2))
  */
 inline tf2::Quaternion to_enu_quat(float qw, float qx, float qy, float qz)
 {
@@ -115,7 +115,7 @@ public:
             std::bind(&Px4BridgeNode::odom_callback, this, std::placeholders::_1));
 
         status_sub_ = this->create_subscription<px4_msgs::msg::VehicleStatus>(
-            "/fmu/out/vehicle_status", px4_qos,
+            "/fmu/out/vehicle_status_v1", px4_qos,
             std::bind(&Px4BridgeNode::status_callback, this, std::placeholders::_1));
 
         // MPC 가속도 명령 수신 (ENU)
@@ -220,9 +220,14 @@ private:
     // ================================================================
     void status_callback(const px4_msgs::msg::VehicleStatus::SharedPtr msg)
     {
-        is_armed_    = (msg->arming_state ==
-                        px4_msgs::msg::VehicleStatus::ARMING_STATE_ARMED);
-        is_offboard_ = (msg->nav_state == NAV_STATE_OFFBOARD);
+        // 1초에 한 번씩 현재 수신되는 드론 상태를 터미널에 출력해 봅니다.
+        RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
+            "📡 [Status Check] arming_state: %d (Armed=2), nav_state: %d (Offboard=14)",
+            msg->arming_state, msg->nav_state);
+
+        // 매크로 대신 확실한 숫자(2, 14)로 직접 비교합니다.
+        is_armed_    = (msg->arming_state == 2);
+        is_offboard_ = (msg->nav_state == 14);
     }
 
     // ================================================================
@@ -367,19 +372,21 @@ private:
         auto now = this->get_clock()->now();
         if (now - last_request_time_ < rclcpp::Duration::from_seconds(5.0)) return;
 
-        if (!is_offboard_) {
+        // 1. 시동(Arm)이 안 걸려있으면 시동부터 걸기!
+        if (!is_armed_) {
+            send_vehicle_command(
+                px4_msgs::msg::VehicleCommand::VEHICLE_CMD_COMPONENT_ARM_DISARM,
+                1.0f);
+            RCLCPP_INFO(this->get_logger(), "🔧 Requesting Arming...");
+            last_request_time_ = now;
+        } 
+        // 2. 시동은 걸렸는데 Offboard가 아니면 Offboard 모드 요청!
+        else if (!is_offboard_) {
             // MAV_CMD_DO_SET_MODE: base_mode=1(CUSTOM), custom_mode=6(OFFBOARD)
             send_vehicle_command(
                 px4_msgs::msg::VehicleCommand::VEHICLE_CMD_DO_SET_MODE,
                 1.0f, 6.0f);
             RCLCPP_INFO(this->get_logger(), "🔧 Requesting Offboard mode...");
-            last_request_time_ = now;
-        } else if (!is_armed_) {
-            // MAV_CMD_COMPONENT_ARM_DISARM: param1=1 → ARM
-            send_vehicle_command(
-                px4_msgs::msg::VehicleCommand::VEHICLE_CMD_COMPONENT_ARM_DISARM,
-                1.0f);
-            RCLCPP_INFO(this->get_logger(), "🔧 Requesting Arming...");
             last_request_time_ = now;
         }
     }

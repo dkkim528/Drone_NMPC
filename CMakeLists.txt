@@ -5,67 +5,47 @@ if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   add_compile_options(-Wall -Wextra -Wpedantic -O2)
 endif()
 
-# ── 의존성 찾기 ───────────────────────────────────────────────────────
 find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
-
-# ROS 표준 메시지
 find_package(std_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
-
-# TF2
 find_package(tf2 REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(tf2_geometry_msgs REQUIRED)
-
-# PX4 msgs (DDS 통신용)
 find_package(px4_msgs REQUIRED)
-
-# CasADi (IPOPT 솔버 포함)
 find_package(casadi REQUIRED)
+find_package(nvblox_msgs REQUIRED)
 
 # ── px4_bridge_node ───────────────────────────────────────────────────
-# 역할: NED↔ENU 변환, TF 브로드캐스트, Offboard/Arming 관리
-# 의존: px4_msgs, tf2, geometry_msgs, nav_msgs
-add_executable(px4_bridge_node
-  src/px4_bridge_node.cpp
-)
+add_executable(px4_bridge_node src/px4_bridge_node.cpp)
 ament_target_dependencies(px4_bridge_node
-  rclcpp
-  nav_msgs
-  geometry_msgs
-  tf2
-  tf2_ros
-  tf2_geometry_msgs
-  px4_msgs
-)
+  rclcpp nav_msgs geometry_msgs tf2 tf2_ros tf2_geometry_msgs px4_msgs)
 
 # ── nmpc_node ──────────────────────────────────────────────────────────
-# 역할: 순수 NMPC 제어 (ENU만, PX4 의존성 없음)
-# 의존: nav_msgs, geometry_msgs, casadi
-add_executable(nmpc_node
-  src/nmpc_node.cpp
-)
+add_executable(nmpc_node src/nmpc_node.cpp)
 ament_target_dependencies(nmpc_node
-  rclcpp
-  nav_msgs
-  geometry_msgs
-)
-target_link_libraries(nmpc_node
-  casadi  # CasADi + IPOPT
-)
+  rclcpp nav_msgs geometry_msgs nvblox_msgs)
+target_link_libraries(nmpc_node casadi)
 
 # ── 설치 ─────────────────────────────────────────────────────────────
-install(TARGETS
-  px4_bridge_node
-  nmpc_node
+install(TARGETS px4_bridge_node nmpc_node
+  DESTINATION lib/${PROJECT_NAME})
+
+# Python 스크립트
+install(PROGRAMS
+  scripts/simple_path_publisher.py
   DESTINATION lib/${PROJECT_NAME}
+  RENAME simple_path_publisher
 )
 
-install(DIRECTORY
-  launch
-  DESTINATION share/${PROJECT_NAME}
+install(PROGRAMS
+  scripts/depth_frame_republisher.py
+  DESTINATION lib/${PROJECT_NAME}
+  RENAME depth_frame_republisher
 )
+
+install(DIRECTORY launch
+  DESTINATION share/${PROJECT_NAME})
 
 ament_package()
