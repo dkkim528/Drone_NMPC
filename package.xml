@@ -11,20 +11,35 @@
 
   <!-- ROS 공통 -->
   <depend>rclcpp</depend>
+  <depend>rclpy</depend>
   <depend>std_msgs</depend>
+  <depend>sensor_msgs</depend>
   <depend>nav_msgs</depend>
   <depend>geometry_msgs</depend>
+  <depend>visualization_msgs</depend>
+  <depend>rosgraph_msgs</depend>
 
-  <!-- TF2 (px4_bridge_node 전용) -->
+  <!-- TF2 -->
   <depend>tf2</depend>
   <depend>tf2_ros</depend>
   <depend>tf2_geometry_msgs</depend>
 
-  <!-- PX4 DDS 메시지 (px4_bridge_node 전용) -->
+  <!-- PX4 DDS 메시지 -->
   <depend>px4_msgs</depend>
 
-  <!-- CasADi / IPOPT (mpc_node 전용) -->
+  <!-- CasADi / IPOPT -->
   <depend>casadi</depend>
+
+  <!-- Interactive Markers (APF goal 설정) -->
+  <depend>interactive_markers</depend>
+
+  <!-- 런타임 전용 (launch 파일에서 사용) -->
+  <exec_depend>ros_gz_bridge</exec_depend>   <!-- Gazebo ↔ ROS 토픽 브릿지 -->
+  <exec_depend>topic_tools</exec_depend>     <!-- relay 노드 -->
+  <exec_depend>nvblox_ros</exec_depend>      <!-- nvblox 매핑 노드 -->
+
+  <!-- NOTE: 기존 <depend>nvblox_msgs</depend> 는 service 사용을 그만뒀으므로
+             빌드 의존에서 제거. 토픽(PointCloud2)은 sensor_msgs 로 처리됨. -->
 
   <export>
     <build_type>ament_cmake</build_type>

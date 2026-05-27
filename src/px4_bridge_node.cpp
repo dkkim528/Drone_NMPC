@@ -1,207 +1,207 @@
 /**
  * px4_bridge_node.cpp
  *
- * 역할:
- * 1. PX4(NED) → ROS(ENU) 좌표 변환 및 표준 토픽 퍼블리시
- * 2. TF 브로드캐스트 (map → odom → base_link)
- * 3. Offboard 모드 전환 및 Arming 관리 (수정됨: Arming 먼저 수행)
- * 4. MPC 가속도 명령(ENU) → PX4(NED) 변환 후 전송
+ *  ★ 패치 (인터페이스 통합) :
+ *    - /cmd/takeoff (Float64) 구독: 입력 고도로 이륙 path 발행
+ *    - /cmd/land    (Empty)   구독: 현재 xy 에서 z=0.1 까지 천천히 하강
+ *    - auto_offboard 의 의미 변경: takeoff 명령을 받기 전엔 ARM/OFFBOARD
+ *      자동 진입 안 함. takeoff 받는 순간 ARM + OFFBOARD 시작.
  *
- * 이 노드만 px4_msgs를 알고 있음. mpc_node는 완전히 플랫폼 독립적.
+ *  takeoff 처리 :
+ *    이륙은 별도 제어가 아니라 RRT* 가 받을 수 있는 "직선 path" 를
+ *    /global_planner/path 로 직접 발행해서 기존 NMPC 가 추종.
+ *    시작점 = 현재 드론 xy + z=현재고도, 끝점 = 현재 xy + z=요청고도.
  *
- * 좌표계:
- * PX4 VehicleOdometry : NED  (x=North, y=East,  z=Down)
- * ROS map / nav_msgs  : ENU  (x=East,  y=North,  z=Up)
- *
- * NED → ENU : [xe, ye, ze] = [ yn,  xn, -zn]
- * ENU → NED : [xn, yn, zn] = [ ye,  xe, -ze]
- *
- * 구독:
- * /fmu/out/vehicle_odometry   (px4_msgs/VehicleOdometry,  NED)
- * /fmu/out/vehicle_status_v1     (px4_msgs/VehicleStatus)
- * /nmpc/cmd_accel             (geometry_msgs/Vector3Stamped, ENU)
- *
- * 퍼블리시:
- * /bridge/odom                (nav_msgs/Odometry,           ENU)
- * /fmu/in/trajectory_setpoint (px4_msgs/TrajectorySetpoint, NED)
- * /fmu/in/offboard_control_mode
- * /fmu/in/vehicle_command
- * TF: map → odom (static), odom → base_link (dynamic)
+ *  land 처리 :
+ *    같은 방식으로 끝점을 z=0.1 로 하는 path 발행.
  */
 
 #include <rclcpp/rclcpp.hpp>
-
-// PX4 msgs (DDS)
 #include <px4_msgs/msg/vehicle_odometry.hpp>
 #include <px4_msgs/msg/vehicle_status.hpp>
 #include <px4_msgs/msg/trajectory_setpoint.hpp>
 #include <px4_msgs/msg/vehicle_command.hpp>
 #include <px4_msgs/msg/offboard_control_mode.hpp>
-
-// ROS 표준 msgs
 #include <nav_msgs/msg/odometry.hpp>
+#include <nav_msgs/msg/path.hpp>
 #include <geometry_msgs/msg/vector3_stamped.hpp>
 #include <geometry_msgs/msg/transform_stamped.hpp>
-
-// TF2
+#include <geometry_msgs/msg/pose_stamped.hpp>
+#include <std_msgs/msg/empty.hpp>
+#include <std_msgs/msg/float64.hpp>
 #include <tf2_ros/transform_broadcaster.h>
 #include <tf2_ros/static_transform_broadcaster.h>
 #include <tf2/LinearMath/Quaternion.h>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
-
 #include <cmath>
 #include <limits>
 
 using namespace std::chrono_literals;
 
-// ====================================================================
-// 좌표계 변환 유틸리티
-// ====================================================================
-namespace ned_enu {
+inline void ned_to_enu(double xn, double yn, double zn,
+                       double &xe, double &ye, double &ze)
+{ xe = yn; ye = xn; ze = -zn; }
 
-// NED → ENU  (위치, 속도 동일하게 적용)
-inline void to_enu(double xn, double yn, double zn,
-                   double &xe, double &ye, double &ze)
-{
-    xe =  yn;
-    ye =  xn;
-    ze = -zn;
-}
+inline void enu_to_ned(double xe, double ye, double ze,
+                       double &xn, double &yn, double &zn)
+{ xn = ye; yn = xe; zn = -ze; }
 
-// ENU → NED  (가속도 명령 역변환)
-inline void to_ned(double xe, double ye, double ze,
-                   double &xn, double &yn, double &zn)
+inline tf2::Quaternion ned_quat_to_enu(float qw, float qx, float qy, float qz)
 {
-    xn =  ye;
-    yn =  xe;
-    zn = -ze;
-}
-
-/**
- * PX4 NED 쿼터니언 → ROS ENU 쿼터니언
- *
- * PX4: q = [w, x, y, z], 기준계 NED
- * 변환: q_enu = q_rot * q_ned
- * q_rot = NED→ENU 기준계 회전 (Rx(π) · Rz(π/2))
- */
-inline tf2::Quaternion to_enu_quat(float qw, float qx, float qy, float qz)
-{
-    // NED body → NED world 쿼터니언
     tf2::Quaternion q_ned(qx, qy, qz, qw);
-
-    // NED world → ENU world 보정 회전
     tf2::Quaternion q_rot;
-    q_rot.setRPY(M_PI, 0.0, M_PI_2); // Rx(180°) · Rz(90°)
-
+    q_rot.setRPY(M_PI, 0.0, M_PI_2);
     return (q_rot * q_ned).normalized();
 }
 
-} // namespace ned_enu
+inline float enu_yaw_to_ned(double yaw_enu)
+{
+    double y = M_PI_2 - yaw_enu;
+    while (y >  M_PI) y -= 2.0 * M_PI;
+    while (y < -M_PI) y += 2.0 * M_PI;
+    return static_cast<float>(y);
+}
 
-// ====================================================================
+inline float yaw_diff(float a, float b)
+{
+    float d = a - b;
+    while (d >  M_PI) d -= 2.0f * M_PI;
+    while (d < -M_PI) d += 2.0f * M_PI;
+    return d;
+}
+
 class Px4BridgeNode : public rclcpp::Node
 {
 public:
     Px4BridgeNode() : Node("px4_bridge_node")
     {
-        // PX4 DDS QoS (sensor_data 프로파일)
-        rmw_qos_profile_t qos_profile = rmw_qos_profile_sensor_data;
-        auto px4_qos = rclcpp::QoS(
-            rclcpp::QoSInitialization(qos_profile.history, 5), qos_profile);
+        declare_parameter("yaw_lock_dist",  1.0);
+        declare_parameter("yaw_rate_max",   0.5);
+        // ★ 의미 변경 :
+        //   true  : takeoff 명령 받기 전부터 자동 ARM+OFFBOARD (이전 동작)
+        //   false : takeoff 명령 받은 순간 ARM+OFFBOARD 시작 (GUI 모드)
+        declare_parameter("auto_offboard",  false);
 
-        // ── Subscribers ──────────────────────────────────────────────
-        odom_sub_ = this->create_subscription<px4_msgs::msg::VehicleOdometry>(
+        yaw_lock_dist_  = get_parameter("yaw_lock_dist").as_double();
+        yaw_rate_max_   = get_parameter("yaw_rate_max").as_double();
+        auto_offboard_  = get_parameter("auto_offboard").as_bool();
+
+        rmw_qos_profile_t qos = rmw_qos_profile_sensor_data;
+        auto px4_qos = rclcpp::QoS(rclcpp::QoSInitialization(qos.history, 5), qos);
+
+        // ── PX4 I/O ─────────────────────────────────────────────────
+        odom_sub_ = create_subscription<px4_msgs::msg::VehicleOdometry>(
             "/fmu/out/vehicle_odometry", px4_qos,
             std::bind(&Px4BridgeNode::odom_callback, this, std::placeholders::_1));
-
-        status_sub_ = this->create_subscription<px4_msgs::msg::VehicleStatus>(
+        status_sub_ = create_subscription<px4_msgs::msg::VehicleStatus>(
             "/fmu/out/vehicle_status_v1", px4_qos,
             std::bind(&Px4BridgeNode::status_callback, this, std::placeholders::_1));
+        cmd_vel_sub_ = create_subscription<geometry_msgs::msg::Vector3Stamped>(
+            "/nmpc/cmd_vel", 10,
+            std::bind(&Px4BridgeNode::cmd_vel_callback, this, std::placeholders::_1));
 
-        // MPC 가속도 명령 수신 (ENU)
-        cmd_accel_sub_ = this->create_subscription<geometry_msgs::msg::Vector3Stamped>(
-            "/nmpc/cmd_accel", 10,
-            std::bind(&Px4BridgeNode::cmd_accel_callback, this, std::placeholders::_1));
-
-        // ── Publishers ───────────────────────────────────────────────
-        // ROS 표준 odometry (ENU) → mpc_node가 구독
-        odom_pub_ = this->create_publisher<nav_msgs::msg::Odometry>(
-            "/bridge/odom", 10);
-
-        // PX4 제어 토픽 (NED)
-        setpoint_pub_ = this->create_publisher<px4_msgs::msg::TrajectorySetpoint>(
+        odom_pub_     = create_publisher<nav_msgs::msg::Odometry>("/bridge/odom", 10);
+        setpoint_pub_ = create_publisher<px4_msgs::msg::TrajectorySetpoint>(
             "/fmu/in/trajectory_setpoint", px4_qos);
-        offboard_pub_ = this->create_publisher<px4_msgs::msg::OffboardControlMode>(
+        offboard_pub_ = create_publisher<px4_msgs::msg::OffboardControlMode>(
             "/fmu/in/offboard_control_mode", px4_qos);
-        command_pub_ = this->create_publisher<px4_msgs::msg::VehicleCommand>(
+        command_pub_  = create_publisher<px4_msgs::msg::VehicleCommand>(
             "/fmu/in/vehicle_command", px4_qos);
 
-        // ── TF ───────────────────────────────────────────────────────
+        // ── ★ GUI 명령 구독 ─────────────────────────────────────────
+        takeoff_sub_ = create_subscription<std_msgs::msg::Float64>(
+            "/cmd/takeoff", 10,
+            std::bind(&Px4BridgeNode::takeoff_callback, this, std::placeholders::_1));
+        land_sub_ = create_subscription<std_msgs::msg::Empty>(
+            "/cmd/land", 10,
+            std::bind(&Px4BridgeNode::land_callback, this, std::placeholders::_1));
+
+        // ── ★ takeoff/land path 발행 ──────────────────────────────────
+        // RRT* 가 /cmd/takeoff_path 를 구독해서 자기 path 로 등록 → 기존
+        // /global_planner/path republish 흐름에 자연스럽게 합류. 토픽 충돌
+        // 없음.
+        rclcpp::QoS path_qos(rclcpp::KeepLast(1));
+        path_qos.transient_local();
+        path_qos.reliable();
+        takeoff_path_pub_ = create_publisher<nav_msgs::msg::Path>(
+            "/cmd/takeoff_path", path_qos);
+
         tf_broadcaster_        = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
         static_tf_broadcaster_ = std::make_unique<tf2_ros::StaticTransformBroadcaster>(*this);
-        publish_static_map_to_odom(); // map → odom 항등 변환 (1회)
+        publish_static_map_to_odom();
 
-        last_request_time_ = this->get_clock()->now();
+        last_request_time_ = (*get_clock()).now();
+        last_cmd_time_     = (*get_clock()).now();
+        current_yaw_ned_   = 0.0f;
+        target_yaw_ned_    = 0.0f;
+        yaw_initialized_   = false;
 
-        // Offboard heartbeat 타이머 (20Hz, PX4 요구사항: 최소 2Hz)
-        offboard_timer_ = this->create_wall_timer(
+        offboard_timer_ = create_wall_timer(
             50ms, std::bind(&Px4BridgeNode::offboard_heartbeat, this));
 
-        RCLCPP_INFO(this->get_logger(),
-            "✅ PX4 Bridge Node started. (NED↔ENU, TF, Arming/Offboard)");
+        if (auto_offboard_)
+            RCLCPP_INFO(get_logger(),
+                "PX4 Bridge Node started. [auto_offboard: ENABLED — auto ARM/OFFBOARD]");
+        else
+            RCLCPP_INFO(get_logger(),
+                "PX4 Bridge Node started. [auto_offboard: DISABLED — wait for /cmd/takeoff]");
     }
 
 private:
-    // ── 상태 ────────────────────────────────────────────────────────
-    bool is_armed_    = false;
-    bool is_offboard_ = false;
+    bool  is_armed_      = false;
+    bool  is_offboard_   = false;
+    bool  yaw_initialized_ = false;
     rclcpp::Time last_request_time_;
-    static constexpr uint8_t NAV_STATE_OFFBOARD = 14;
+    rclcpp::Time last_cmd_time_;
+    static constexpr double CMD_TIMEOUT_SEC = 0.5;
 
-    // 마지막으로 받은 가속도 명령 (ENU), 초기값은 hover(NaN 세팅)
-    double last_ax_enu_ = 0.0;
-    double last_ay_enu_ = 0.0;
-    double last_az_enu_ = 0.0;
+    double last_vx_enu_ = 0.0;
+    double last_vy_enu_ = 0.0;
+    double last_vz_enu_ = 0.0;
     bool   has_cmd_     = false;
 
-    // ── ROS 핸들 ────────────────────────────────────────────────────
-    rclcpp::Subscription<px4_msgs::msg::VehicleOdometry>::SharedPtr  odom_sub_;
-    rclcpp::Subscription<px4_msgs::msg::VehicleStatus>::SharedPtr    status_sub_;
-    rclcpp::Subscription<geometry_msgs::msg::Vector3Stamped>::SharedPtr cmd_accel_sub_;
+    float  current_yaw_ned_ = 0.0f;
+    float  target_yaw_ned_  = 0.0f;
+    bool   yaw_locked_      = false;
+    double yaw_lock_dist_   = 1.0;
+    double yaw_rate_max_    = 0.5;
+    bool   auto_offboard_   = false;
+
+    // ★ takeoff 명령 수신 후 ARM+OFFBOARD 진입 가능
+    bool   takeoff_requested_ = false;
+
+    // 현재 드론 위치 (ENU) — takeoff path 생성용
+    double cur_pos_enu_[3] = {0.0, 0.0, 0.0};
+    bool   has_pos_         = false;
+
+    rclcpp::Subscription<px4_msgs::msg::VehicleOdometry>::SharedPtr    odom_sub_;
+    rclcpp::Subscription<px4_msgs::msg::VehicleStatus>::SharedPtr      status_sub_;
+    rclcpp::Subscription<geometry_msgs::msg::Vector3Stamped>::SharedPtr cmd_vel_sub_;
+    rclcpp::Subscription<std_msgs::msg::Float64>::SharedPtr            takeoff_sub_;
+    rclcpp::Subscription<std_msgs::msg::Empty>::SharedPtr              land_sub_;
 
     rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr              odom_pub_;
     rclcpp::Publisher<px4_msgs::msg::TrajectorySetpoint>::SharedPtr    setpoint_pub_;
     rclcpp::Publisher<px4_msgs::msg::OffboardControlMode>::SharedPtr   offboard_pub_;
     rclcpp::Publisher<px4_msgs::msg::VehicleCommand>::SharedPtr        command_pub_;
+    rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr                  takeoff_path_pub_;
 
     rclcpp::TimerBase::SharedPtr offboard_timer_;
-
     std::unique_ptr<tf2_ros::TransformBroadcaster>       tf_broadcaster_;
     std::unique_ptr<tf2_ros::StaticTransformBroadcaster> static_tf_broadcaster_;
 
-    // ================================================================
-    // TF: map → odom (정적 항등 변환, 1회)
-    // ================================================================
     void publish_static_map_to_odom()
     {
         geometry_msgs::msg::TransformStamped t;
-        t.header.stamp    = this->get_clock()->now();
+        t.header.stamp    = (*get_clock()).now();
         t.header.frame_id = "map";
         t.child_frame_id  = "odom";
-        // 항등 변환
-        t.transform.translation.x = 0.0;
-        t.transform.translation.y = 0.0;
-        t.transform.translation.z = 0.0;
-        t.transform.rotation.w    = 1.0;
-        static_tf_broadcaster_->sendTransform(t);
+        t.transform.rotation.w = 1.0;
+        (*static_tf_broadcaster_).sendTransform(t);
     }
 
-    // ================================================================
-    // TF: odom → base_link (동적, ENU 위치/자세)
-    // ================================================================
-    void publish_dynamic_odom_to_baselink(
-        const rclcpp::Time &stamp,
-        double xe, double ye, double ze,
+    void publish_odom_to_baselink(
+        const rclcpp::Time &stamp, double xe, double ye, double ze,
         const tf2::Quaternion &q_enu)
     {
         geometry_msgs::msg::TransformStamped t;
@@ -212,181 +212,246 @@ private:
         t.transform.translation.y = ye;
         t.transform.translation.z = ze;
         t.transform.rotation      = tf2::toMsg(q_enu);
-        tf_broadcaster_->sendTransform(t);
+        (*tf_broadcaster_).sendTransform(t);
     }
 
-    // ================================================================
-    // VehicleStatus 콜백: arming / nav_state 갱신
-    // ================================================================
     void status_callback(const px4_msgs::msg::VehicleStatus::SharedPtr msg)
     {
-        // 1초에 한 번씩 현재 수신되는 드론 상태를 터미널에 출력해 봅니다.
-        RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
-            "📡 [Status Check] arming_state: %d (Armed=2), nav_state: %d (Offboard=14)",
-            msg->arming_state, msg->nav_state);
-
-        // 매크로 대신 확실한 숫자(2, 14)로 직접 비교합니다.
-        is_armed_    = (msg->arming_state == 2);
-        is_offboard_ = (msg->nav_state == 14);
+        RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 2000,
+            "arming=%d, nav=%d", (*msg).arming_state, (*msg).nav_state);
+        is_armed_    = ((*msg).arming_state == 2);
+        is_offboard_ = ((*msg).nav_state == 14);
     }
 
-    // ================================================================
-    // VehicleOdometry 콜백: NED → ENU 변환, 퍼블리시, TF 브로드캐스트
-    // ================================================================
     void odom_callback(const px4_msgs::msg::VehicleOdometry::SharedPtr msg)
     {
-        auto now = this->get_clock()->now();
+        auto now = (*get_clock()).now();
+        double pe[3], ve[3];
+        ned_to_enu((*msg).position[0], (*msg).position[1], (*msg).position[2],
+                   pe[0], pe[1], pe[2]);
+        ned_to_enu((*msg).velocity[0], (*msg).velocity[1], (*msg).velocity[2],
+                   ve[0], ve[1], ve[2]);
 
-        // ① 위치 NED → ENU
-        double pe[3];
-        ned_enu::to_enu(msg->position[0], msg->position[1], msg->position[2],
-                        pe[0], pe[1], pe[2]);
+        cur_pos_enu_[0] = pe[0];
+        cur_pos_enu_[1] = pe[1];
+        cur_pos_enu_[2] = pe[2];
+        has_pos_ = true;
 
-        // ② 속도 NED → ENU
-        double ve[3];
-        ned_enu::to_enu(msg->velocity[0], msg->velocity[1], msg->velocity[2],
-                        ve[0], ve[1], ve[2]);
+        tf2::Quaternion q_enu = ned_quat_to_enu((*msg).q[0], (*msg).q[1], (*msg).q[2], (*msg).q[3]);
 
-        // ③ 쿼터니언 NED → ENU  (PX4: q=[w,x,y,z])
-        tf2::Quaternion q_enu =
-            ned_enu::to_enu_quat(msg->q[0], msg->q[1], msg->q[2], msg->q[3]);
+        tf2::Matrix3x3 m(tf2::Quaternion((*msg).q[1], (*msg).q[2], (*msg).q[3], (*msg).q[0]));
+        double roll, pitch, yaw;
+        m.getRPY(roll, pitch, yaw);
+        current_yaw_ned_ = static_cast<float>(yaw);
 
-        // ④ nav_msgs/Odometry 퍼블리시 (ENU, mpc_node용)
+        if (!yaw_initialized_) {
+            target_yaw_ned_ = current_yaw_ned_;
+            yaw_initialized_ = true;
+        }
+
         nav_msgs::msg::Odometry odom_msg;
         odom_msg.header.stamp    = now;
         odom_msg.header.frame_id = "odom";
         odom_msg.child_frame_id  = "base_link";
-
-        odom_msg.pose.pose.position.x = pe[0];
-        odom_msg.pose.pose.position.y = pe[1];
-        odom_msg.pose.pose.position.z = pe[2];
+        odom_msg.pose.pose.position.x  = pe[0];
+        odom_msg.pose.pose.position.y  = pe[1];
+        odom_msg.pose.pose.position.z  = pe[2];
         odom_msg.pose.pose.orientation = tf2::toMsg(q_enu);
-
-        odom_msg.twist.twist.linear.x = ve[0];
-        odom_msg.twist.twist.linear.y = ve[1];
-        odom_msg.twist.twist.linear.z = ve[2];
-
-        odom_pub_->publish(odom_msg);
-
-        // ⑤ TF 브로드캐스트: odom → base_link
-        publish_dynamic_odom_to_baselink(now, pe[0], pe[1], pe[2], q_enu);
+        odom_msg.twist.twist.linear.x  = ve[0];
+        odom_msg.twist.twist.linear.y  = ve[1];
+        odom_msg.twist.twist.linear.z  = ve[2];
+        (*odom_pub_).publish(odom_msg);
+        publish_odom_to_baselink(now, pe[0], pe[1], pe[2], q_enu);
     }
 
-    // ================================================================
-    // MPC 가속도 명령 콜백 (ENU) → NED 변환 후 PX4 TrajectorySetpoint 전송
-    // ================================================================
-    void cmd_accel_callback(const geometry_msgs::msg::Vector3Stamped::SharedPtr msg)
+    void cmd_vel_callback(const geometry_msgs::msg::Vector3Stamped::SharedPtr msg)
     {
-        last_ax_enu_ = msg->vector.x;
-        last_ay_enu_ = msg->vector.y;
-        last_az_enu_ = msg->vector.z;
+        last_vx_enu_ = (*msg).vector.x;
+        last_vy_enu_ = (*msg).vector.y;
+        last_vz_enu_ = (*msg).vector.z;
         has_cmd_     = true;
+        last_cmd_time_ = (*get_clock()).now();
 
-        double ax_ned, ay_ned, az_ned;
-        ned_enu::to_ned(last_ax_enu_, last_ay_enu_, last_az_enu_,
-                        ax_ned, ay_ned, az_ned);
+        double vx_ned, vy_ned, vz_ned;
+        enu_to_ned(last_vx_enu_, last_vy_enu_, last_vz_enu_,
+                   vx_ned, vy_ned, vz_ned);
 
-        px4_msgs::msg::TrajectorySetpoint sp;
-        sp.timestamp         = this->get_clock()->now().nanoseconds() / 1000;
-        sp.acceleration[0]   = static_cast<float>(ax_ned);
-        sp.acceleration[1]   = static_cast<float>(ay_ned);
-        sp.acceleration[2]   = static_cast<float>(az_ned);
-        // 위치/속도는 NaN → 가속도 제어 모드
-        sp.position[0]       = std::numeric_limits<float>::quiet_NaN();
-        sp.position[1]       = std::numeric_limits<float>::quiet_NaN();
-        sp.position[2]       = std::numeric_limits<float>::quiet_NaN();
-        sp.velocity[0]       = std::numeric_limits<float>::quiet_NaN();
-        sp.velocity[1]       = std::numeric_limits<float>::quiet_NaN();
-        sp.velocity[2]       = std::numeric_limits<float>::quiet_NaN();
-        sp.yaw               = std::numeric_limits<float>::quiet_NaN();
-        sp.yawspeed          = std::numeric_limits<float>::quiet_NaN();
-        setpoint_pub_->publish(sp);
-    }
+        double speed_xy = std::hypot(last_vx_enu_, last_vy_enu_);
 
-    // ================================================================
-    // OffboardControlMode heartbeat + Offboard/Arming 관리 (20Hz 타이머)
-    //
-    // PX4 요구사항:
-    //   - OffboardControlMode를 setpoint보다 먼저, 꾸준히 전송해야 함
-    //   - Offboard 진입 전에 충분한 횟수(~2초)의 setpoint 스트림이 필요
-    // ================================================================
-    void offboard_heartbeat()
-    {
-        // ① OffboardControlMode 항상 전송 (가속도 제어 선언)
-        px4_msgs::msg::OffboardControlMode ocm;
-        ocm.timestamp    = this->get_clock()->now().nanoseconds() / 1000;
-        ocm.position     = false;
-        ocm.velocity     = false;
-        ocm.acceleration = true;  // 가속도 제어 모드
-        ocm.attitude     = false;
-        ocm.body_rate    = false;
-        offboard_pub_->publish(ocm);
-
-        // ② MPC 명령이 없을 때는 호버링 setpoint 유지 (0 가속도, NED)
-        if (!has_cmd_) {
-            px4_msgs::msg::TrajectorySetpoint sp;
-            sp.timestamp       = this->get_clock()->now().nanoseconds() / 1000;
-            sp.acceleration[0] = 0.0f;
-            sp.acceleration[1] = 0.0f;
-            sp.acceleration[2] = 0.0f;
-            sp.position[0]     = std::numeric_limits<float>::quiet_NaN();
-            sp.position[1]     = std::numeric_limits<float>::quiet_NaN();
-            sp.position[2]     = std::numeric_limits<float>::quiet_NaN();
-            sp.velocity[0]     = std::numeric_limits<float>::quiet_NaN();
-            sp.velocity[1]     = std::numeric_limits<float>::quiet_NaN();
-            sp.velocity[2]     = std::numeric_limits<float>::quiet_NaN();
-            sp.yaw             = std::numeric_limits<float>::quiet_NaN();
-            sp.yawspeed        = std::numeric_limits<float>::quiet_NaN();
-            setpoint_pub_->publish(sp);
+        if (yaw_locked_) {
+            if (speed_xy > 0.3) {
+                yaw_locked_ = false;
+            }
+        } else {
+            if (speed_xy < 0.1) {
+                yaw_locked_ = true;
+            }
         }
 
-        // ③ Offboard 전환 → Arming (5초 쿨다운)
+        if (!yaw_locked_) {
+            double yaw_enu  = std::atan2(last_vy_enu_, last_vx_enu_);
+            target_yaw_ned_ = enu_yaw_to_ned(yaw_enu);
+        }
+
+        publish_velocity_setpoint(vx_ned, vy_ned, vz_ned, target_yaw_ned_);
+    }
+
+    // ─────────────────────────────────────────────────────────────────
+    //  ★ /cmd/takeoff 콜백 — 입력 고도로 이륙
+    // ─────────────────────────────────────────────────────────────────
+    void takeoff_callback(const std_msgs::msg::Float64::SharedPtr msg)
+    {
+        if (!has_pos_) {
+            RCLCPP_WARN(get_logger(),
+                "Takeoff requested but no odom yet. Ignoring.");
+            return;
+        }
+        double target_alt = (*msg).data;
+        if (target_alt < 0.3 || target_alt > 10.0) {
+            RCLCPP_WARN(get_logger(),
+                "Takeoff altitude %.2f out of safe range [0.3, 10.0]. Ignoring.",
+                target_alt);
+            return;
+        }
+
+        RCLCPP_INFO(get_logger(),
+            "[CMD] Takeoff request: cur=(%.2f,%.2f,%.2f) → target z=%.2f",
+            cur_pos_enu_[0], cur_pos_enu_[1], cur_pos_enu_[2], target_alt);
+
+        // ARM + OFFBOARD 진입 트리거
+        takeoff_requested_ = true;
+
+        // ── 직선 takeoff path 발행 ────────────────────────────────────
+        publish_vertical_path(cur_pos_enu_[2], target_alt);
+    }
+
+    // ─────────────────────────────────────────────────────────────────
+    //  ★ /cmd/land 콜백 — 현재 xy 에서 z=0.1 까지 천천히 하강
+    // ─────────────────────────────────────────────────────────────────
+    void land_callback(const std_msgs::msg::Empty::SharedPtr /*msg*/)
+    {
+        if (!has_pos_) {
+            RCLCPP_WARN(get_logger(),
+                "Land requested but no odom yet. Ignoring.");
+            return;
+        }
+        RCLCPP_INFO(get_logger(),
+            "[CMD] Land request: cur=(%.2f,%.2f,%.2f) → z=0.1",
+            cur_pos_enu_[0], cur_pos_enu_[1], cur_pos_enu_[2]);
+
+        publish_vertical_path(cur_pos_enu_[2], 0.1);
+    }
+
+    // ─────────────────────────────────────────────────────────────────
+    //  현재 xy 에서 (z_start → z_end) 의 직선 path 를 RRT* 토픽에 발행.
+    //  trajectory_optimizer_node 가 이걸 받아서 부드러운 polynomial 로
+    //  변환 → NMPC 가 추종 → 드론이 이륙/착륙.
+    // ─────────────────────────────────────────────────────────────────
+    void publish_vertical_path(double z_start, double z_end)
+    {
+        nav_msgs::msg::Path msg;
+        msg.header.frame_id = "map";
+        msg.header.stamp    = (*get_clock()).now();
+
+        // 시작점과 끝점만 있으면 RRT* 형식과 호환.
+        // (trajectory_optimizer 가 다운샘플하므로 점이 적어도 OK)
+        const double x = cur_pos_enu_[0];
+        const double y = cur_pos_enu_[1];
+
+        // 일정 간격으로 dense 보간 (trajectory_optimizer 의 downsample 이
+        // segment 수를 결정하므로 적당히 5-10 개 정도면 충분).
+        const int n_pts = 8;
+        for (int i = 0; i < n_pts; ++i) {
+            double t = static_cast<double>(i) / (n_pts - 1);
+            double z = z_start + t * (z_end - z_start);
+
+            geometry_msgs::msg::PoseStamped ps;
+            ps.header             = msg.header;
+            ps.pose.position.x    = x;
+            ps.pose.position.y    = y;
+            ps.pose.position.z    = z;
+            ps.pose.orientation.w = 1.0;
+            msg.poses.push_back(ps);
+        }
+        (*takeoff_path_pub_).publish(msg);
+    }
+
+    void publish_velocity_setpoint(double vx, double vy, double vz, float yaw_ned)
+    {
+        px4_msgs::msg::TrajectorySetpoint sp;
+        sp.timestamp   = (*get_clock()).now().nanoseconds() / 1000;
+        sp.velocity[0] = static_cast<float>(vx);
+        sp.velocity[1] = static_cast<float>(vy);
+        sp.velocity[2] = static_cast<float>(vz);
+        sp.yaw         = yaw_ned;
+        sp.yawspeed    = std::numeric_limits<float>::quiet_NaN();
+
+        sp.position[0]     = std::numeric_limits<float>::quiet_NaN();
+        sp.position[1]     = std::numeric_limits<float>::quiet_NaN();
+        sp.position[2]     = std::numeric_limits<float>::quiet_NaN();
+        sp.acceleration[0] = std::numeric_limits<float>::quiet_NaN();
+        sp.acceleration[1] = std::numeric_limits<float>::quiet_NaN();
+        sp.acceleration[2] = std::numeric_limits<float>::quiet_NaN();
+
+        (*setpoint_pub_).publish(sp);
+    }
+
+    void offboard_heartbeat()
+    {
+        px4_msgs::msg::OffboardControlMode ocm;
+        ocm.timestamp    = (*get_clock()).now().nanoseconds() / 1000;
+        ocm.position     = false;
+        ocm.velocity     = true;
+        ocm.acceleration = false;
+        ocm.attitude     = false;
+        ocm.body_rate    = false;
+        (*offboard_pub_).publish(ocm);
+
+        auto age = ((*get_clock()).now() - last_cmd_time_).seconds();
+        if (!has_cmd_ || age > CMD_TIMEOUT_SEC) {
+            publish_velocity_setpoint(0.0, 0.0, 0.0, target_yaw_ned_);
+        }
+
         manage_offboard_and_arming();
     }
 
-    // ================================================================
-    // VehicleCommand 전송 헬퍼
-    // ================================================================
-    void send_vehicle_command(uint16_t command,
-                              float param1 = 0.0f,
-                              float param2 = 0.0f)
+    void send_vehicle_command(uint16_t command, float p1=0.0f, float p2=0.0f)
     {
         px4_msgs::msg::VehicleCommand cmd;
-        cmd.timestamp        = this->get_clock()->now().nanoseconds() / 1000;
+        cmd.timestamp        = (*get_clock()).now().nanoseconds() / 1000;
         cmd.command          = command;
-        cmd.param1           = param1;
-        cmd.param2           = param2;
+        cmd.param1           = p1;
+        cmd.param2           = p2;
         cmd.target_system    = 1;
         cmd.target_component = 1;
         cmd.source_system    = 1;
         cmd.source_component = 1;
         cmd.from_external    = true;
-        command_pub_->publish(cmd);
+        (*command_pub_).publish(cmd);
     }
 
-    // ================================================================
-    // Offboard 전환 및 Arming 순차 처리
-    // ================================================================
+    // ─────────────────────────────────────────────────────────────────
+    //  ★ ARM / OFFBOARD 진입 :
+    //    - auto_offboard=true   → 항상 진입 시도 (이전 동작)
+    //    - auto_offboard=false  → /cmd/takeoff 받기 전에는 대기
+    // ─────────────────────────────────────────────────────────────────
     void manage_offboard_and_arming()
     {
-        auto now = this->get_clock()->now();
+        // GUI 모드 : takeoff 요청 받기 전엔 안 들어감
+        if (!auto_offboard_ && !takeoff_requested_) return;
+
+        auto now = (*get_clock()).now();
         if (now - last_request_time_ < rclcpp::Duration::from_seconds(5.0)) return;
 
-        // 1. 시동(Arm)이 안 걸려있으면 시동부터 걸기!
         if (!is_armed_) {
             send_vehicle_command(
-                px4_msgs::msg::VehicleCommand::VEHICLE_CMD_COMPONENT_ARM_DISARM,
-                1.0f);
-            RCLCPP_INFO(this->get_logger(), "🔧 Requesting Arming...");
+                px4_msgs::msg::VehicleCommand::VEHICLE_CMD_COMPONENT_ARM_DISARM, 1.0f);
+            RCLCPP_INFO(get_logger(), "Requesting Arming...");
             last_request_time_ = now;
-        } 
-        // 2. 시동은 걸렸는데 Offboard가 아니면 Offboard 모드 요청!
-        else if (!is_offboard_) {
-            // MAV_CMD_DO_SET_MODE: base_mode=1(CUSTOM), custom_mode=6(OFFBOARD)
+        } else if (!is_offboard_) {
             send_vehicle_command(
-                px4_msgs::msg::VehicleCommand::VEHICLE_CMD_DO_SET_MODE,
-                1.0f, 6.0f);
-            RCLCPP_INFO(this->get_logger(), "🔧 Requesting Offboard mode...");
+                px4_msgs::msg::VehicleCommand::VEHICLE_CMD_DO_SET_MODE, 1.0f, 6.0f);
+            RCLCPP_INFO(get_logger(), "Requesting Offboard...");
             last_request_time_ = now;
         }
     }
